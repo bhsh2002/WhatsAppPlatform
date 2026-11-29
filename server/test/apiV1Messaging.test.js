@@ -107,6 +107,7 @@ const invoke = (router, method, routePath, request = {}) => new Promise((resolve
 function createHarness({ responses = [], billing: billingOverride } = {}) {
     const database = createDatabase();
     const billing = billingOverride || createBilling();
+    const credentialRequests = [];
     const requests = [];
     const callbacks = [];
     const cleaned = [];
@@ -114,7 +115,8 @@ function createHarness({ responses = [], billing: billingOverride } = {}) {
     const errors = [];
     const router = createApiV1MessagingRouter({
         database,
-        credentialResolver: tenantId => {
+        credentialResolver: (tenantId, phoneNumberId) => {
+            credentialRequests.push({ tenantId, phoneNumberId });
             const tenant = database.prepare(
                 'SELECT id, name, phone_number_id, status FROM tenants WHERE id = ?',
             ).get(tenantId);
@@ -155,6 +157,7 @@ function createHarness({ responses = [], billing: billingOverride } = {}) {
     return {
         database,
         billing,
+        credentialRequests,
         requests,
         callbacks,
         cleaned,
@@ -499,6 +502,88 @@ test('API v1 URL media validates public HTTPS input and settles successful and f
             { status: 'failed', media_url: 'https://cdn.example.com/files/terms.pdf' },
         ],
     );
+});
+
+test('API v1 PDF upload returns the Meta media ID without sending a message', async (t) => {
+    const id = '123456789012345';
+    const h = createHarness({ responses: [
+        { ok: true, status: 200, data: { id } },
+    ] });
+    t.after(() => h.database.close());
+
+    const result = await invoke(h.router, 'post', '/media/upload-to-meta', {
+        headers: { 'x-whatsapp-phone-number-id': 'phone/A' },
+        file: file('/tmp/certificate.pdf', 'application/pdf', ' certificate.pdf '),
+    });
+
+    assert.equal(result.statusCode, 200);
+    assert.deepEqual(result.body, { id });
+    assert.deepEqual(h.credentialRequests, [{ tenantId: 1, phoneNumberId: 'phone/A' }]);
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.requests[0].url, 'https://graph.test/v25.0/phone%2FA/media');
+    assert.equal(h.requests[0].init.method, 'POST');
+    assert.equal(h.requests[0].init.headers.Authorization, 'Bearer token-1');
+    assert.deepEqual(h.forms[0].entries, [
+        ['messaging_product', 'whatsapp'],
+        ['type', 'application/pdf'],
+        ['file', Buffer.from('file:/tmp/certificate.pdf'), {
+            filename: 'certificate.pdf',
+            contentType: 'application/pdf',
+        }],
+    ]);
+    assert.deepEqual(h.cleaned, ['/tmp/certificate.pdf']);
+    assert.deepEqual(h.billing.calls, { reserves: [], commits: [], releases: [] });
+    assert.deepEqual(h.callbacks, []);
+    assert.equal(h.database.prepare('SELECT COUNT(*) AS count FROM messages').get().count, 0);
+    assert.equal(h.database.prepare('SELECT COUNT(*) AS count FROM activity_logs').get().count, 0);
+});
+
+test('API v1 PDF upload rejects missing files, non-PDF files and suspended tenants before Meta', async (t) => {
+    const h = createHarness();
+    t.after(() => h.database.close());
+
+    const missing = await invoke(h.router, 'post', '/media/upload-to-meta');
+    assert.equal(missing.statusCode, 400);
+    assert.match(missing.body.error, /file|ملف/i);
+
+    const wrongType = await invoke(h.router, 'post', '/media/upload-to-meta', {
+        file: file('/tmp/not-a-pdf.txt', 'text/plain', 'not-a-pdf.txt'),
+    });
+    assert.equal(wrongType.statusCode, 400);
+
+    const suspended = await invoke(h.router, 'post', '/media/upload-to-meta', {
+        tenantId: 3,
+        file: file('/tmp/suspended.pdf'),
+    });
+    assert.equal(suspended.statusCode, 403);
+
+    assert.deepEqual(h.requests, []);
+    assert.deepEqual(h.cleaned, ['/tmp/not-a-pdf.txt', '/tmp/suspended.pdf']);
+});
+
+test('API v1 PDF upload cleans files after Meta rejects the upload or returns an invalid ID', async (t) => {
+    const h = createHarness({ responses: [
+        { ok: false, status: 503, error: { message: 'Upload unavailable' } },
+        { ok: true, status: 200, data: { id: 'not-a-numeric-id' } },
+    ] });
+    t.after(() => h.database.close());
+
+    const upstreamFailure = await invoke(h.router, 'post', '/media/upload-to-meta', {
+        file: file('/tmp/rejected.pdf'),
+    });
+    assert.equal(upstreamFailure.statusCode, 503);
+
+    const invalidId = await invoke(h.router, 'post', '/media/upload-to-meta', {
+        file: file('/tmp/invalid-id.pdf'),
+    });
+    assert.equal(invalidId.statusCode, 502);
+    assert.equal(invalidId.body.id, undefined);
+
+    assert.equal(h.requests.length, 2);
+    assert.ok(h.requests.every(request => request.url.endsWith('/media')));
+    assert.deepEqual(h.cleaned, ['/tmp/rejected.pdf', '/tmp/invalid-id.pdf']);
+    assert.deepEqual(h.billing.calls, { reserves: [], commits: [], releases: [] });
+    assert.deepEqual(h.callbacks, []);
 });
 
 test('API v1 document upload cleans files and only bills the downstream message send', async (t) => {

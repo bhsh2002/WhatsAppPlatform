@@ -16,6 +16,7 @@ import {
 import { getTenantCredentials } from '../../services/credentials.js';
 import { normalizeFilename } from '../../services/filenames.js';
 import { readMetaResponse, sendMetaFailure, summarizeMetaException } from '../../services/metaHttp.js';
+import { createNativeWhatsAppMediaTransport } from '../../services/nativeWhatsAppMediaTransport.js';
 import {
     buildInteractivePayload,
     buildRichTemplateContent,
@@ -105,6 +106,12 @@ export function createApiV1MessagingRouter({
     }
 
     const router = express.Router();
+    const mediaTransport = createNativeWhatsAppMediaTransport({
+        fetchImpl,
+        apiBase,
+        parseMetaResponse,
+        formDataFactory,
+    });
 
     const resolveContext = async req => {
         const tenantId = Number(req.tenantId);
@@ -404,6 +411,40 @@ export function createApiV1MessagingRouter({
             });
         } catch (error) {
             return handleRouteError(res, error, 'Send media error', 'Failed to send media');
+        }
+    });
+
+    router.post('/media/upload-to-meta', documentUploadMiddleware, async (req, res) => {
+        try {
+            const file = req.file;
+            if (!file) return res.status(400).json({ error: 'file is required' });
+            if (file.mimetype !== 'application/pdf') {
+                throw new InvalidWhatsAppMessageError(
+                    'Only PDF files are supported',
+                    { code: 'MEDIA_TYPE_MISMATCH' },
+                );
+            }
+
+            const context = await resolveContext(req);
+            if (context.error) return res.status(context.status).json({ error: context.error, code: context.code });
+
+            const { result } = await mediaTransport.upload({
+                context,
+                bytes: readFile(file.path),
+                mimeType: file.mimetype,
+                filename: file.originalname,
+            });
+            if (!result.ok) return sendMetaFailure(res, result, 'Failed to upload PDF');
+
+            const mediaId = result.data?.id;
+            if (typeof mediaId !== 'string' || !/^\d+$/.test(mediaId)) {
+                return res.status(502).json({ error: 'Meta API response did not include a valid media id' });
+            }
+            return res.json({ id: mediaId });
+        } catch (error) {
+            return handleRouteError(res, error, 'Upload PDF error', 'Failed to upload PDF');
+        } finally {
+            cleanup(req.file);
         }
     });
 
