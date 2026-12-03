@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { persistVerifiedWhatsAppNumbers } from '../services/verifiedWhatsAppNumbers.js';
 import { createSqliteReadPrincipalVerifier, localReadPrincipal } from '../services/centralProductRead.js';
+import { isTenantAccountPrincipal } from '../security/tenantAccount.js';
 import express from 'express';
 
 import {
@@ -228,7 +229,7 @@ export function createTenantMetaOnboardingRouter({
         const principal = Object.freeze(localReadPrincipal(req.user));
         const original = principalBinding(principal);
         const assertCurrent = () => {
-            if (principal.role !== 'tenant' || !Number.isSafeInteger(principal.sessionExpiresAt)
+            if (!isTenantAccountPrincipal(principal) || !Number.isSafeInteger(principal.sessionExpiresAt)
                 || principal.sessionExpiresAt * 1000 <= now() || principalBinding(localReadPrincipal(req.user)) !== original
                 || verifyNativePrincipal(principal) !== true) throw new NativeMetaOwnerSessionError(code);
             return true;

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isTenantAccountPrincipal } from '../security/tenantAccount.js';
 import { persistVerifiedWhatsAppNumbers } from './verifiedWhatsAppNumbers.js';
 import { listTenantWhatsAppNumbers } from './whatsappNumbers.js';
 
@@ -55,12 +56,12 @@ export class GuidedWhatsAppSetupService {
     }
     #slot(p) { return `${p.tenantId}:${p.userId}`; }
     #local(p, flow) {
-        if (!Number.isSafeInteger(p?.tenantId) || p.tenantId < 1 || !Number.isSafeInteger(p.userId) || p.userId < 1
-            || p.role !== 'tenant' || !text(p.sessionId, 4096) || !Number.isSafeInteger(p.authVersion) || p.authVersion < 0
+        if (!isTenantAccountPrincipal(p) || !Number.isSafeInteger(p.userId) || p.userId < 1
+            || !text(p.sessionId, 4096) || !Number.isSafeInteger(p.authVersion) || p.authVersion < 0
             || !Number.isSafeInteger(p.sessionExpiresAt) || p.sessionExpiresAt * 1000 <= this.now() || this.verify(p) !== true) fail('context_changed', 403);
         const user = this.db.prepare('SELECT tenant_id,role,is_active,auth_version FROM users WHERE id=?').get(p.userId);
         const tenant = this.db.prepare('SELECT status FROM tenants WHERE id=?').get(p.tenantId);
-        if (!user || user.tenant_id !== p.tenantId || user.role !== 'tenant' || user.is_active !== 1
+        if (!user || user.tenant_id !== p.tenantId || user.role !== p.role || user.is_active !== 1
             || user.auth_version !== p.authVersion || !['Active', 'Warning'].includes(tenant?.status)) fail('context_changed', 403);
         if (flow && (flow.binding !== binding(p) || this.#flows.get(this.#slot(p)) !== flow)) fail('context_changed', 403);
         if (flow && flow.expires <= this.now()) fail('expired', 409);

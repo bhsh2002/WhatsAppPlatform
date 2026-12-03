@@ -832,9 +832,11 @@ test('page linking rejects ownership by another tenant without exposing that ten
     );
 });
 
-test('WhatsApp onboarding verifies WABA phone ownership before encrypted tenant update', async (t) => {
+test('embedded WhatsApp onboarding lets the production user role connect a verified WABA phone', async (t) => {
     const db = createDatabase();
     t.after(() => db.close());
+    const owner = { ...nativeOwner(), role: 'user' };
+    db.prepare('UPDATE users SET role = ? WHERE id = ?').run(owner.role, owner.id);
     const calls = [];
     const requestMeta = async (url, init) => {
         calls.push({ url, init });
@@ -855,11 +857,11 @@ test('WhatsApp onboarding verifies WABA phone ownership before encrypted tenant 
     });
 
     const initial = await invokeRoute(router, 'get', '/whatsapp/status', {
-        user: nativeOwner(1),
+        user: owner,
     });
     assert.equal(initial.body.connected, false);
     const mismatched = await invokeRoute(router, 'post', '/whatsapp/connect', {
-        user: nativeOwner(),
+        user: owner,
         body: { code: 'wa-code', waba_id: 'waba-1', phone_number_id: 'phone-other' },
     });
     assert.equal(mismatched.statusCode, 400);
@@ -867,7 +869,7 @@ test('WhatsApp onboarding verifies WABA phone ownership before encrypted tenant 
     assert.equal(db.prepare('SELECT waba_id FROM tenants WHERE id = 1').get().waba_id, null);
 
     const connected = await invokeRoute(router, 'post', '/whatsapp/connect', {
-        user: nativeOwner(),
+        user: owner,
         body: {
             code: 'wa-code',
             waba_id: 'waba-1',
@@ -896,7 +898,7 @@ test('WhatsApp onboarding verifies WABA phone ownership before encrypted tenant 
     assert.equal(calls.at(-1).init.headers.Authorization, 'Bearer wa-token');
 
     const conflict = await invokeRoute(router, 'post', '/whatsapp/connect', {
-        user: nativeOwner(),
+        user: owner,
         body: { code: 'new-code', waba_id: 'waba-1', phone_number_id: 'phone-1' },
     });
     assert.equal(conflict.statusCode, 409);

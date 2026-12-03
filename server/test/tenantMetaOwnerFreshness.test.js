@@ -39,7 +39,7 @@ const fixture = async t => {
             let raw = ''; for await (const chunk of req) raw += chunk;
             const form = new URLSearchParams(raw); body = { access_token: form.get('grant_type') ? 'owned-long-user-token' : 'owned-short-user-token' };
         } else if (url.pathname === '/v25.0/debug_token') body = { data: { is_valid: true, app_id: 'owned-meta-app',
-            scopes: ['pages_show_list', 'pages_messaging'], expires_at: Math.floor(clock / 1000) + 7200 } };
+            scopes: ['pages_show_list', 'pages_messaging'], expires_at: call.inputToken?.startsWith('owned-page-') ? 0 : Math.floor(clock / 1000) + 7200 } };
         else if (url.pathname === '/v25.0/me') body = { id: 'owned-meta-person', name: 'Owned Meta person' };
         else if (url.pathname === '/v25.0/me/accounts') {
             const pages = [{ id: 'owned-page-a', name: 'First named page', access_token: 'owned-page-a-token' },
@@ -84,6 +84,32 @@ const fixture = async t => {
 };
 const denied = value => { assert.equal(value.status, 403); assert.equal(value.body.code, 'META_OWNER_SESSION_REQUIRED'); assert.equal(value.body.clear_previous, true); };
 const revoke = f => f.db.prepare('INSERT INTO revoked_tokens VALUES(?)').run(f.user.jti);
+
+test('a tenant account with the production user role can authorize and link a Facebook page', async t => {
+    const f = await fixture(t);
+    const owner = { ...f.user, role: 'user' };
+    const setRole = f.db.prepare('UPDATE users SET role = ? WHERE id = ?');
+    setRole.run(owner.role, owner.id);
+    f.principal(owner);
+
+    const context = await f.connected();
+    const beforeLink = f.calls.length;
+    setRole.run('tenant', owner.id);
+    denied(await f.link(context.link_state, ['owned-page-a']));
+    assert.equal(f.calls.length, beforeLink);
+
+    setRole.run(owner.role, owner.id);
+    const linked = await f.link(context.link_state, ['owned-page-a']);
+    assert.equal(linked.status, 200);
+    assert.equal(linked.body.success, true);
+    assert.deepEqual(f.db.prepare('SELECT tenant_id, page_id, webhook_subscribed FROM tenant_pages').get(), {
+        tenant_id: owner.tenant_id, page_id: 'owned-page-a', webhook_subscribed: 1,
+    });
+
+    setRole.run('employee', owner.id);
+    f.principal({ ...owner, role: 'employee' });
+    denied(await f.request('GET', '/facebook/auth-url'));
+});
 
 test('Facebook profile HTTP await cannot persist a credential or profile after auth-version withdrawal', async t => {
     const f = await fixture(t); f.reply(async call => { if (call.path === '/v25.0/me') f.db.prepare('UPDATE users SET auth_version=1 WHERE id=1').run(); });

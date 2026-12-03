@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import express from 'express';
+import { createSqliteReadPrincipalVerifier } from '../services/centralProductRead.js';
 import { GuidedWhatsAppSetupService } from '../services/guidedWhatsAppSetup.js';
 import { createGuidedWhatsAppSetupRouter } from '../routes/guidedWhatsAppSetup.js';
 
@@ -23,22 +24,25 @@ const aes = () => {
     decrypt(value) { const bytes = Buffer.from(value, 'base64'); const decipher = crypto.createDecipheriv('aes-256-gcm', key, bytes.subarray(0, 12));
         decipher.setAuthTag(bytes.subarray(12, 28)); return Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString(); } };
 };
-const open = async t => {
+const open = async (t, role = 'tenant') => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-guided-owned-http-'));
     const db = new Database(path.join(directory, 'owned.sqlite'));
     db.exec(`CREATE TABLE tenants(id INTEGER PRIMARY KEY,name TEXT,status TEXT,phone_number_id TEXT,waba_id TEXT,business_id TEXT,
         dataset_id TEXT,access_token TEXT,access_token_encrypted TEXT,updated_at TEXT);
-        CREATE TABLE users(id INTEGER PRIMARY KEY,tenant_id INTEGER,role TEXT,is_active INTEGER,auth_version INTEGER);
+        CREATE TABLE users(id INTEGER PRIMARY KEY,tenant_id INTEGER,role TEXT,is_active INTEGER,auth_version INTEGER,tokens_revoked_at TEXT);
+        CREATE TABLE revoked_tokens(jti TEXT PRIMARY KEY);
         INSERT INTO tenants(id,name,status) VALUES(1,'Owned tenant','Active'),(2,'Other tenant','Active');
-        INSERT INTO users VALUES(1,1,'tenant',1,0),(2,2,'tenant',1,0),(3,1,'employee',1,0);
+        INSERT INTO users VALUES(2,2,'tenant',1,0,NULL),(3,1,'employee',1,0,NULL);
         CREATE TABLE tenant_whatsapp_numbers(id INTEGER PRIMARY KEY,tenant_id INTEGER,phone_number_id TEXT UNIQUE,waba_id TEXT,
             business_id TEXT,dataset_id TEXT,display_phone_number TEXT,verified_name TEXT,label TEXT,quality_rating TEXT,
             platform_status TEXT,access_token_encrypted TEXT,is_default INTEGER,is_active INTEGER,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT,
             UNIQUE(tenant_id,phone_number_id));
         CREATE UNIQUE INDEX one_default ON tenant_whatsapp_numbers(tenant_id) WHERE is_default=1;
         CREATE TABLE activity_logs(id INTEGER PRIMARY KEY,tenant_id INTEGER,tenant_name TEXT,event_type TEXT,description TEXT,status TEXT);`);
+    db.prepare('INSERT INTO users VALUES(1,1,?,1,0,NULL)').run(role);
     let clock = Date.now(); let verified = true; let after = async () => {};
-    const principal = { tenantId: 1, userId: 1, sessionId: 'owned-synthetic-jti', authVersion: 0, role: 'tenant', sessionExpiresAt: Math.floor(clock / 1000) + 7200 };
+    const issuedAt = Math.floor(clock / 1000);
+    const principal = { tenantId: 1, userId: 1, sessionId: 'owned-synthetic-jti', authVersion: 0, role, issuedAt, sessionExpiresAt: issuedAt + 7200 };
     const state = { scopes: ['business_management', 'whatsapp_business_management', 'whatsapp_business_messaging'],
         user: 'meta-person', app: APP, type: 'USER', tokenExpires: Math.floor(clock / 1000) + 3600,
         businesses: [{ id: 'owned-business', name: 'المؤسسة المملوكة' }],
@@ -101,19 +105,21 @@ const open = async t => {
         after: fn => { after = fn; }, clock: value => { clock = value; }, time: () => clock, verify: value => { verified = value; } };
 };
 
-test('actual owned HTTP code flow names business/account/phone and persists only the verified selection, encrypted', async t => {
-    const f = await open(t);
+test('a production tenant user can complete the HTTP authorization flow and persist only the verified, encrypted number', async t => {
+    const f = await open(t, 'user');
+    const service = f.make({ verifyLocalPrincipal: createSqliteReadPrincipalVerifier(f.db) });
+    assert.equal(service.status(f.principal).stage, 'idle');
     f.db.prepare(`INSERT INTO tenant_whatsapp_numbers(tenant_id,phone_number_id,waba_id,access_token_encrypted,is_default,is_active)
         VALUES(1,'existing-phone','existing-waba',?,1,1)`).run(f.encryption.encrypt('previous-owned-token'));
-    const started = f.service.start(f.principal);
+    const started = service.start(f.principal);
     const authorize = new URL(started.authorization_url);
     assert.equal(authorize.origin, f.origin); assert.equal(authorize.searchParams.get('state'), started.state);
     assert.equal(authorize.searchParams.get('response_type'), 'code'); assert.equal(authorize.searchParams.has('client_secret'), false);
-    let step = await f.service.complete(f.principal, { code: 'owned-code', state: started.state });
+    let step = await service.complete(f.principal, { code: 'owned-code', state: started.state });
     assert.equal(step.stage, 'business'); assert.equal(step.choices[0].label, 'المؤسسة المملوكة');
-    step = await f.service.choose(f.principal, { choice: step.choices[0].value }); assert.equal(step.stage, 'account');
-    step = await f.service.choose(f.principal, { choice: step.choices[0].value }); assert.equal(step.stage, 'phone');
-    const result = await f.service.connect(f.principal, { choice: step.choices[0].value });
+    step = await service.choose(f.principal, { choice: step.choices[0].value }); assert.equal(step.stage, 'account');
+    step = await service.choose(f.principal, { choice: step.choices[0].value }); assert.equal(step.stage, 'phone');
+    const result = await service.connect(f.principal, { choice: step.choices[0].value });
     assert.equal(result.stage, 'connected'); assert.equal(result.webhook_status, 'confirmed');
     const rows = f.db.prepare('SELECT * FROM tenant_whatsapp_numbers ORDER BY id').all();
     assert.equal(rows.length, 2); assert.equal(rows[0].is_default, 1); assert.equal(rows[1].is_default, 0);
