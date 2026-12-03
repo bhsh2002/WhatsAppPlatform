@@ -44,7 +44,7 @@ const open = async (t, role = 'tenant') => {
     const issuedAt = Math.floor(clock / 1000);
     const principal = { tenantId: 1, userId: 1, sessionId: 'owned-synthetic-jti', authVersion: 0, role, issuedAt, sessionExpiresAt: issuedAt + 7200 };
     const state = { scopes: ['business_management', 'whatsapp_business_management', 'whatsapp_business_messaging'],
-        user: 'meta-person', app: APP, type: 'USER', tokenExpires: Math.floor(clock / 1000) + 3600,
+        user: 'meta-person', app: APP, type: 'USER', tokenExpires: Math.floor(clock / 1000) + 3600, dataAccessExpires: 0,
         businesses: [{ id: 'owned-business', name: 'المؤسسة المملوكة' }],
         accounts: [{ id: 'owned-waba', name: 'الحساب المعتمد' }],
         phones: [{ id: 'owned-phone', verified_name: 'متجرنا', display_phone_number: '+218 91 000 0000', status: 'CONNECTED' },
@@ -66,7 +66,7 @@ const open = async (t, role = 'tenant') => {
             } else if (url.pathname === '/v25.0/debug_token') {
                 assert.equal(req.headers.authorization, `Bearer ${APP}|${SECRET}`); assert.ok([SHORT, TOKEN].includes(url.searchParams.get('input_token')));
                 body = { data: { is_valid: true, app_id: state.app, user_id: state.user, type: state.type, scopes: state.scopes,
-                    expires_at: state.tokenExpires, data_access_expires_at: 0 } };
+                    expires_at: state.tokenExpires, data_access_expires_at: state.dataAccessExpires } };
             } else {
                 assert.ok([SHORT, TOKEN].some(token => req.headers.authorization === `Bearer ${token}`));
                 if (url.pathname === '/v25.0/me') body = { id: state.user, name: 'Owned Meta person' };
@@ -107,6 +107,10 @@ const open = async (t, role = 'tenant') => {
 
 test('a production tenant user can complete the HTTP authorization flow and persist only the verified, encrypted number', async t => {
     const f = await open(t, 'user');
+    f.state.tokenExpires = 0;
+    f.state.dataAccessExpires = Math.floor(f.time() / 1000) + 3600;
+    f.state.phones[0].status = 'PENDING';
+    f.state.phones[0].name_status = 'PENDING_REVIEW';
     const service = f.make({ verifyLocalPrincipal: createSqliteReadPrincipalVerifier(f.db) });
     assert.equal(service.status(f.principal).stage, 'idle');
     f.db.prepare(`INSERT INTO tenant_whatsapp_numbers(tenant_id,phone_number_id,waba_id,access_token_encrypted,is_default,is_active)
@@ -123,9 +127,11 @@ test('a production tenant user can complete the HTTP authorization flow and pers
     assert.equal(result.stage, 'connected'); assert.equal(result.webhook_status, 'confirmed');
     const rows = f.db.prepare('SELECT * FROM tenant_whatsapp_numbers ORDER BY id').all();
     assert.equal(rows.length, 2); assert.equal(rows[0].is_default, 1); assert.equal(rows[1].is_default, 0);
-    assert.equal(rows[1].phone_number_id, 'owned-phone'); assert.equal(f.encryption.decrypt(rows[1].access_token_encrypted), TOKEN);
+    assert.equal(rows[1].phone_number_id, 'owned-phone'); assert.equal(rows[1].platform_status, 'PENDING');
+    assert.equal(f.encryption.decrypt(rows[1].access_token_encrypted), SHORT);
     assert.equal(f.db.prepare('SELECT count(*) n FROM activity_logs').get().n, 1);
-    for (const privateValue of [TOKEN, SECRET, 'owned-business', 'owned-waba', 'owned-phone', 'meta-person']) assert.equal(JSON.stringify(result).includes(privateValue), false);
+    for (const privateValue of [SHORT, TOKEN, SECRET, 'owned-business', 'owned-waba', 'owned-phone', 'meta-person']) assert.equal(JSON.stringify(result).includes(privateValue), false);
+    assert.equal(f.calls.some(row => row.query.grant_type === 'fb_exchange_token'), false);
     assert.equal(f.calls.filter(row => row.path.endsWith('/subscribed_apps')).length, 1);
     assert.equal(f.calls.some(row => row.path.endsWith('/messages')), false);
 });
@@ -147,12 +153,28 @@ test('OAuth state belongs to the current native owner and code exchange is claim
 
 test('actual provider app, user-token type, permissions and expiry are verified before any named discovery or save', async t => {
     const f = await open(t);
-    for (const [field, bad] of [['app', 'foreign-app'], ['type', 'SYSTEM_USER'], ['scopes', ['business_management']], ['tokenExpires', 1]]) {
+    for (const [field, bad] of [['app', 'foreign-app'], ['type', 'SYSTEM_USER'], ['scopes', ['business_management']],
+        ['tokenExpires', undefined], ['tokenExpires', -1], ['tokenExpires', 1]]) {
         const old = f.state[field]; f.state[field] = bad; const before = f.calls.length;
         await assert.rejects(f.complete(), rejectCode('permission_required'));
         assert.equal(f.calls.slice(before).some(row => row.path.endsWith('/me/businesses')), false);
         assert.equal(f.service.status(f.principal).stage, 'expired'); f.state[field] = old;
     }
+    assert.equal(f.db.prepare('SELECT count(*) n FROM tenant_whatsapp_numbers').get().n, 0);
+});
+
+test('a Meta user token with zero expiry can discover a phone and remains bounded by its data-access expiry', async t => {
+    const f = await open(t);
+    f.state.tokenExpires = 0;
+    f.state.dataAccessExpires = Math.floor(f.time() / 1000) + 60;
+    const step = await f.phone();
+    assert.equal(step.stage, 'phone');
+    assert.equal(step.choices[0].label, 'متجرنا');
+    const callsBeforeExpiry = f.calls.length;
+
+    f.clock(f.state.dataAccessExpires * 1000);
+    await assert.rejects(f.service.connect(f.principal, { choice: step.choices[0].value }), rejectCode('permission_required'));
+    assert.equal(f.calls.length, callsBeforeExpiry);
     assert.equal(f.db.prepare('SELECT count(*) n FROM tenant_whatsapp_numbers').get().n, 0);
 });
 

@@ -161,13 +161,18 @@ export class GuidedWhatsAppSetupService {
         const data = result.data;
         if (data?.is_valid !== true || String(data.app_id) !== this.config.appId || data.type !== 'USER' || !graphId(data.user_id)
             || !Array.isArray(data.scopes) || !SCOPES.every(scope => data.scopes.includes(scope))
-            || !Number.isSafeInteger(data.expires_at) || data.expires_at * 1000 <= this.now()
+            || !Number.isSafeInteger(data.expires_at) || data.expires_at < 0
+            || (data.expires_at !== 0 && data.expires_at * 1000 <= this.now())
             || (data.data_access_expires_at != null && (!Number.isSafeInteger(data.data_access_expires_at)
                 || (data.data_access_expires_at !== 0 && data.data_access_expires_at * 1000 <= this.now())))) fail('permission_required', 403);
-        flow.authorityExpires = Math.min(data.expires_at * 1000, data.data_access_expires_at ? data.data_access_expires_at * 1000 : Infinity);
+        // Meta uses zero for an expiry that is not set. Apply any finite token or data-access deadline.
+        flow.authorityExpires = Math.min(
+            data.expires_at > 0 ? data.expires_at * 1000 : Infinity,
+            data.data_access_expires_at > 0 ? data.data_access_expires_at * 1000 : Infinity,
+        );
         const user = await this.#json(p, flow, 'me', { token, query: { fields: 'id,name' } });
         if (!graphId(user.id) || String(user.id) !== String(data.user_id) || (expectedUser && String(user.id) !== expectedUser)) fail('provider_identity_changed', 403);
-        return String(user.id);
+        return { user: String(user.id), tokenExpiresAt: data.expires_at };
     }
     async #list(p, flow, token, path, fields) {
         const all = []; let after = null; const seen = new Set();
@@ -201,15 +206,17 @@ export class GuidedWhatsAppSetupService {
             try {
                 const exchanged = await this.#json(p, flow, 'oauth/access_token', { query: { client_id: this.config.appId,
                     client_secret: this.config.appSecret, redirect_uri: this.config.redirectUri, code: input.code } });
-                if (!text(exchanged.access_token, 8192)) fail('provider_invalid', 502);
-                const firstUser = await this.#authority(p, flow, exchanged.access_token);
-                // Meta's documented server-only exchange avoids persisting the
-                // default short-lived login token. It creates no refresh grant.
-                const extended = await this.#json(p, flow, 'oauth/access_token', { query: { grant_type: 'fb_exchange_token',
-                    client_id: this.config.appId, client_secret: this.config.appSecret, fb_exchange_token: exchanged.access_token } });
-                if (!text(extended.access_token, 8192)) fail('provider_invalid', 502);
-                const token = extended.access_token;
-                const user = await this.#authority(p, flow, token, firstUser);
+                let token = exchanged.access_token;
+                if (!text(token, 8192)) fail('provider_invalid', 502);
+                const { user, tokenExpiresAt } = await this.#authority(p, flow, token);
+                if (tokenExpiresAt > 0) {
+                    // Meta's server-only exchange extends login tokens with a finite lifetime.
+                    const extended = await this.#json(p, flow, 'oauth/access_token', { query: { grant_type: 'fb_exchange_token',
+                        client_id: this.config.appId, client_secret: this.config.appSecret, fb_exchange_token: token } });
+                    token = extended.access_token;
+                    if (!text(token, 8192)) fail('provider_invalid', 502);
+                    await this.#authority(p, flow, token, user);
+                }
                 const businesses = await this.#list(p, flow, token, 'me/businesses', 'id,name');
                 const payload = { token, user, choices: this.#choices(businesses, 'business') };
                 flow.stage = 'business'; this.#seal(p, flow, payload);
