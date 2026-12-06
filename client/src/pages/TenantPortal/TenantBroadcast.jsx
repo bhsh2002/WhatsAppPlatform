@@ -1,9 +1,11 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Box, Paper, Typography, TextField, Button, FormControl, InputLabel, MenuItem, CircularProgress, Alert, Chip, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Stepper, Step, StepLabel, Card, CardContent, Divider, LinearProgress, ToggleButton, ToggleButtonGroup, Tooltip } from '@mui/material';
 import Select from '../../components/Form/AccessibleSelect';
 import { Campaign as CampaignIcon, Send as SendIcon, CheckCircle as SuccessIcon, Error as ErrorIcon, TextFields as StaticIcon, Person as ContactIcon, AttachFile as AttachFileIcon } from '@mui/icons-material';
 import api from '../../api';
 import { tx } from "../../i18n/tx";
+import ApprovedTemplateNotice from '../../components/WhatsApp/ApprovedTemplateNotice';
+import { useWhatsAppNumbers } from '../../context/WhatsAppNumberContext';
 import { BroadcastRecipientsStep } from '../Broadcast/BroadcastRecipientsStep';
 import {
   MEDIA_ACCEPT,
@@ -16,6 +18,7 @@ import {
   getBroadcastMediaLabels,
   previewBroadcastBody
 } from '../Broadcast/broadcastConfig';
+import { useApprovedWhatsAppTemplates } from './useApprovedWhatsAppTemplates';
 function extractAllVariables(template) {
   const result = {
     header: [],
@@ -64,10 +67,12 @@ function extractAllVariables(template) {
   return result;
 }
 const TenantBroadcast = () => {
+  const { selectedPhoneNumberId } = useWhatsAppNumbers();
+  const templateCatalog = useApprovedWhatsAppTemplates(selectedPhoneNumberId);
+  const { templates } = templateCatalog;
   const [activeStep, setActiveStep] = useState(0);
-  const [templates, setTemplates] = useState([]);
-  const [selectedTemplate, setSelectedTemplate] = useState(null);
-  const [templateLanguage, setTemplateLanguage] = useState('ar');
+  const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const selectedTemplate = templates.find(template => template.id === selectedTemplateId);
   const [variableConfigs, setVariableConfigs] = useState({});
   const [recipientsTab, setRecipientsTab] = useState(0);
   const [recipientsText, setRecipientsText] = useState('');
@@ -80,6 +85,15 @@ const TenantBroadcast = () => {
   const [results, setResults] = useState(null);
   const [error, setError] = useState(null);
   const [progressPct, setProgressPct] = useState(0);
+  const mounted = useRef(false);
+  const jobPoll = useRef(null);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      window.clearInterval(jobPoll.current);
+    };
+  }, []);
   const allVars = useMemo(() => extractAllVariables(selectedTemplate), [selectedTemplate]);
   const headerMediaType = selectedTemplate?.header_type?.toLowerCase?.();
   const hasMediaHeader = MEDIA_HEADER_TYPES.includes(headerMediaType);
@@ -114,12 +128,6 @@ const TenantBroadcast = () => {
   const canProceedStep1 = uniqueRecipients.length > 0 && uniqueRecipients.length <= 100;
   useEffect(() => {
     const load = async () => {
-      try {
-        const data = await api.getPortalTemplates();
-        setTemplates(data || []);
-      } catch (_) {
-        setTemplates([]);
-      }
       try {
         setContactsLoading(true);
         const data = await api.getPortalContacts();
@@ -211,7 +219,7 @@ const TenantBroadcast = () => {
   };
   const buildHeaderMediaParameter = async config => {
     if (config.source === 'upload') {
-      const uploaded = await api.uploadPortalMediaToMeta(config.file);
+      const uploaded = await api.uploadPortalMediaToMeta(config.file, selectedPhoneNumberId);
       const media = {
         id: uploaded.id
       };
@@ -234,8 +242,9 @@ const TenantBroadcast = () => {
     const hasContactSource = Object.values(variableConfigs).some(c => c?.source === 'contact');
     const payload = {
       recipients: uniqueRecipients,
+      meta_template_id: selectedTemplate.id,
       template_name: selectedTemplate.name,
-      template_language: templateLanguage
+      template_language: selectedTemplate.language,
     };
     const staticComponents = [];
     if (hasMediaHeader) {
@@ -357,13 +366,17 @@ const TenantBroadcast = () => {
     return payload;
   };
   const handleSend = async () => {
-    if (!selectedTemplate || uniqueRecipients.length === 0) return;
+    const isCurrent = () => mounted.current && api.isCurrentWhatsAppSender(selectedPhoneNumberId);
+    if (sending || !canProceedStep0 || !canProceedStep1 || !isCurrent()) return;
     try {
       setSending(true);
       setError(null);
       setResults(null);
       setProgressPct(0);
-      const data = await api.portalBroadcast(await buildPayload());
+      const payload = await buildPayload();
+      if (!isCurrent()) return;
+      const data = await api.portalBroadcast(payload, selectedPhoneNumberId);
+      if (!isCurrent()) return;
       if (data.job_id) {
         pollJobStatus(data.job_id);
       } else {
@@ -372,17 +385,20 @@ const TenantBroadcast = () => {
         setSending(false);
       }
     } catch (err) {
+      if (!isCurrent()) return;
       setError(err.message);
       setSending(false);
     }
   };
   const pollJobStatus = id => {
-    const interval = setInterval(async () => {
+    const interval = window.setInterval(async () => {
       try {
         const job = await api.getPortalBroadcastJob(id);
+        if (!mounted.current || jobPoll.current !== interval) return;
         setProgressPct(job.progress_pct || 0);
         if (job.status === 'completed') {
-          clearInterval(interval);
+          window.clearInterval(interval);
+          jobPoll.current = null;
           const parsedResults = job.results ? typeof job.results === 'string' ? JSON.parse(job.results) : job.results : [];
           setResults({
             total: job.total_recipients,
@@ -393,7 +409,8 @@ const TenantBroadcast = () => {
           setActiveStep(3);
           setSending(false);
         } else if (job.status === 'failed') {
-          clearInterval(interval);
+          window.clearInterval(interval);
+          jobPoll.current = null;
           setError(job.error || tx("auto.k_e5ac673f50a7"));
           setSending(false);
         }
@@ -402,10 +419,11 @@ const TenantBroadcast = () => {
         // Continue polling on transient errors
       }
     }, 1500);
+    jobPoll.current = interval;
   };
   const handleReset = () => {
     setActiveStep(0);
-    setSelectedTemplate(null);
+    setSelectedTemplateId('');
     setRecipientsText('');
     setResults(null);
     setError(null);
@@ -600,14 +618,13 @@ const TenantBroadcast = () => {
         gap: 3,
         mt: 2
       }}>
-                        <FormControl fullWidth>
+                        <ApprovedTemplateNotice catalog={templateCatalog} />
+                        {templates.length > 0 && <FormControl fullWidth>
                             <InputLabel>{tx("auto.k_4f4ec9f764bd")}</InputLabel>
-                            <Select value={selectedTemplate?.id || ''} label={tx("auto.k_4f4ec9f764bd")} onChange={e => {
-            setSelectedTemplate(templates.find(t => t.id === e.target.value));
-          }}>
-                                {templates.filter(t => t.status?.toLowerCase() === 'approved').map(t => <MenuItem key={t.id} value={t.id}>{t.name} ({t.language || 'ar'})</MenuItem>)}
+                            <Select value={selectedTemplate?.id || ''} label={tx("auto.k_4f4ec9f764bd")} onChange={e => setSelectedTemplateId(e.target.value)}>
+                                {templates.map(template => <MenuItem key={template.id} value={template.id}>{template.name} ({template.language})</MenuItem>)}
                             </Select>
-                        </FormControl>
+                        </FormControl>}
 
                         {selectedTemplate && <Card variant="outlined">
                                 <CardContent>
@@ -691,14 +708,6 @@ const TenantBroadcast = () => {
                                 </Card>
                             </Box>}
 
-                        <FormControl fullWidth size="small">
-                            <InputLabel>{tx("auto.k_d76522a03537")}</InputLabel>
-                            <Select value={templateLanguage} label={tx("auto.k_d76522a03537")} onChange={e => setTemplateLanguage(e.target.value)}>
-                                <MenuItem value="ar">{tx("auto.k_9970632f55af")}</MenuItem>
-                                <MenuItem value="en">English</MenuItem>
-                                <MenuItem value="en_US">English (US)</MenuItem>
-                            </Select>
-                        </FormControl>
                     </Box>
                     <Box sx={{
         mt: 3,
@@ -764,7 +773,7 @@ const TenantBroadcast = () => {
           }}>
                                 <CardContent>
                                     <Typography variant="caption" color="text.secondary">{tx("auto.k_4f4ec9f764bd")}</Typography>
-                                    <Typography variant="h6">{selectedTemplate?.name}</Typography>
+                                    <Typography variant="h6">{selectedTemplate?.name} ({selectedTemplate?.language})</Typography>
                                 </CardContent>
                             </Card>
                             <Card variant="outlined" sx={{
@@ -852,7 +861,7 @@ const TenantBroadcast = () => {
         justifyContent: 'space-between'
       }}>
                         <Button onClick={() => setActiveStep(1)} disabled={sending}>{tx("auto.k_f533ebab64f4")}</Button>
-                        <Button variant="contained" color="success" startIcon={sending ? <CircularProgress size={20} color="inherit" /> : <SendIcon />} onClick={handleSend} disabled={sending} size="large">
+                        <Button variant="contained" color="success" startIcon={sending ? <CircularProgress size={20} color="inherit" /> : <SendIcon />} onClick={handleSend} disabled={sending || !canProceedStep0 || !canProceedStep1} size="large">
                             {sending ? tx("auto.k_b303cc20c191") : tx("auto.k_c456680d98de", {
             value1: uniqueRecipients.length
           })}

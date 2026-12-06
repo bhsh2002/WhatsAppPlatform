@@ -31,11 +31,13 @@ const ChatWindow = ({
   getMediaDownloadUrl,
   getDateKey,
   templates = [],
+  templateCatalog = null,
+  templatePickerScope = true,
   windowStatus = null,
   integrationProducts = [],
   productCapability = null
 }) => {
-  const [showTemplatePicker, setShowTemplatePicker] = useState(false);
+  const [openTemplatePickerScope, setOpenTemplatePickerScope] = useState(null);
   const [showInteractiveDialog, setShowInteractiveDialog] = useState(false);
   const [attachMenuAnchor, setAttachMenuAnchor] = useState(null);
   const [showProductPicker, setShowProductPicker] = useState(false);
@@ -137,7 +139,7 @@ const ChatWindow = ({
     return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
   };
   const handleOpenTemplatePicker = () => {
-    setShowTemplatePicker(true);
+    setOpenTemplatePickerScope(templatePickerScope);
     setAttachMenuAnchor(null);
   };
   const handleOpenFilePicker = () => {
@@ -383,7 +385,7 @@ const ChatWindow = ({
         alignItems: 'center',
         gap: 0.5
       }}>
-                        <IconButton size="small" onClick={() => setShowTemplatePicker(true)} title={tx("auto.k_1efe52278509")}>
+                        <IconButton size="small" onClick={handleOpenTemplatePicker} title={tx("auto.k_1efe52278509")}>
                             <TemplateIcon />
                         </IconButton>
                         {productCapability && <Tooltip title={productCapability.reason || ''} arrow>
@@ -505,7 +507,9 @@ const ChatWindow = ({
             </Dialog>
 
             {/* Template Picker */}
-            <TemplatePicker open={showTemplatePicker} onClose={() => setShowTemplatePicker(false)} onSelect={onSendTemplate} templates={templates} />
+            <TemplatePicker key={templatePickerScope} open={openTemplatePickerScope === templatePickerScope}
+                onClose={() => setOpenTemplatePickerScope(null)} onSelect={onSendTemplate}
+                templates={templateCatalog?.templates ?? templates} catalog={templateCatalog} />
 
 
             {/* Interactive Message Dialog */}

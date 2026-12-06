@@ -65,6 +65,11 @@ const invokeRoute = (router, method, routePath, request = {}) => new Promise((re
     const res = {
         statusCode: 200,
         body: undefined,
+        headers: {},
+        set(name, value) {
+            this.headers[name.toLowerCase()] = value;
+            return this;
+        },
         status(value) {
             this.statusCode = value;
             return this;
@@ -98,6 +103,183 @@ function createRouter(db, overrides = {}) {
         ...overrides,
     });
 }
+
+function addSenderNumbers(db) {
+    db.exec(`
+        CREATE TABLE tenant_whatsapp_numbers (
+            id INTEGER PRIMARY KEY, tenant_id INTEGER, phone_number_id TEXT, waba_id TEXT,
+            access_token_encrypted TEXT, is_active INTEGER, is_default INTEGER, created_at TEXT
+        );
+        INSERT INTO tenant_whatsapp_numbers VALUES
+            (1, 1, 'phone-a', 'waba/A', 'source-token', 1, 1, '2026-01-01'),
+            (2, 1, 'phone-target', 'waba-target', 'target-token', 1, 0, '2026-01-01'),
+            (3, 1, 'phone-no-token', 'waba-other', NULL, 1, 0, '2026-01-01'),
+            (4, 1, 'phone-no-waba', NULL, 'number-token', 1, 0, '2026-01-01'),
+            (5, 2, 'phone-b', 'waba-b', 'other-token', 1, 1, '2026-01-01');
+        UPDATE templates SET status = 'approved', meta_template_id = '1001' WHERE id = 1;
+    `);
+}
+
+const senderRequest = phoneNumberId => ({
+    user: { tenant_id: 1 },
+    headers: { 'x-whatsapp-phone-number-id': phoneNumberId },
+});
+
+test('approved templates use the selected WABA and its live approvals without modifying the tenant catalog', async t => {
+    const db = createDatabase();
+    t.after(() => db.close());
+    addSenderNumbers(db);
+    const before = db.prepare('SELECT * FROM templates ORDER BY id').all();
+    const calls = [];
+    const router = createRouter(db, {
+        requestMeta: async (url, init) => {
+            const endpoint = new URL(url);
+            calls.push({ endpoint, init });
+            if (endpoint.pathname.includes('waba%2FA')) return { ok: true, status: 200, data: { data: [{
+                id: '1001', name: 'welcome', language: 'ar', status: 'APPROVED',
+                components: [{ type: 'BODY', text: 'Approved on source' }],
+            }] } };
+            if (endpoint.searchParams.has('after')) return { ok: true, status: 200, data: { data: [{
+                id: '1004', name: 'account_reply', language: 'en_US', status: 'APPROVED', parameter_format: 'POSITIONAL',
+                components: [{ type: 'HEADER', format: 'TEXT', text: 'Hello' }, { type: 'BODY', text: 'Reply' }],
+            }] } };
+            return { ok: true, status: 200, data: {
+                data: [
+                    { id: '1002', name: 'welcome', language: 'ar', status: 'PENDING' },
+                    {
+                        id: '1003', name: 'provider_only', language: 'ar', status: 'APPROVED', category: 'UTILITY', parameter_format: 'NAMED',
+                        access_token: 'ignored-response-token',
+                        components: [
+                            { type: 'HEADER', format: 'DOCUMENT', example: { header_handle: ['private-example-handle'] } },
+                            { type: 'BODY', text: 'إلى {{customer}}', example: { body_text: [['private-example-name']] } },
+                            { type: 'FOOTER', text: 'خدمة العملاء' },
+                            { type: 'BUTTONS', buttons: [{ type: 'URL', text: 'عرض', url: 'https://example.test/{{1}}', example: ['private-example-url'] }] },
+                        ],
+                    },
+                ],
+                paging: { next: 'https://graph.test/v25.0/waba-target/message_templates?after=cursor-2&access_token=private-next-token&status=PENDING' },
+            } };
+        },
+    });
+
+    const target = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-target'));
+    assert.equal(target.statusCode, 200);
+    assert.equal(target.headers['cache-control'], 'no-store');
+    assert.equal(target.body.phone_number_id, 'phone-target');
+    assert.deepEqual(target.body.templates.map(row => row.id), ['1003', '1004']);
+    assert.deepEqual(target.body.templates[0], {
+        id: '1003', name: 'provider_only', language: 'ar', status: 'approved', category: 'UTILITY',
+        header_type: 'document', header_content: null, body: 'إلى {{customer}}', footer: 'خدمة العملاء',
+        buttons: JSON.stringify([{ type: 'URL', text: 'عرض', url: 'https://example.test/{{1}}' }]),
+        variables: null, parameter_format: 'named',
+    });
+    assert.equal(target.body.templates[1].header_content, 'Hello');
+    assert.equal(target.body.templates[1].parameter_format, 'positional');
+    assert.doesNotMatch(JSON.stringify(target.body), /private-example|response-token|private-next-token/);
+    assert.deepEqual(calls.map(({ endpoint }) => endpoint.pathname), [
+        '/v25.0/waba-target/message_templates', '/v25.0/waba-target/message_templates',
+    ]);
+    assert.ok(calls.every(({ endpoint, init }) => !endpoint.searchParams.has('status')
+        && !endpoint.searchParams.has('access_token') && init.headers.Authorization === 'Bearer target-token'
+        && init.redirect === 'error' && init.signal instanceof AbortSignal));
+    assert.equal(calls[1].endpoint.searchParams.get('after'), 'cursor-2');
+
+    const source = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-a'));
+    assert.equal(source.body.phone_number_id, 'phone-a');
+    assert.deepEqual(source.body.templates.map(row => row.id), ['1001']);
+    assert.equal(calls[2].init.headers.Authorization, 'Bearer source-token');
+    const foreign = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-b'));
+    assert.equal(foreign.statusCode, 404);
+    assert.equal(calls.length, 3);
+    assert.deepEqual(db.prepare('SELECT * FROM templates ORDER BY id').all(), before);
+    assert.equal(db.prepare('SELECT COUNT(*) count FROM activity_logs').get().count, 0);
+});
+
+test('approved template verification fails closed on absent credentials, unsafe paging or changed sender', async t => {
+    const db = createDatabase();
+    t.after(() => db.close());
+    addSenderNumbers(db);
+    const approvedRow = { id: '1003', name: 'provider_only', language: 'ar', status: 'APPROVED' };
+    let mode = 'upstream';
+    let calls = 0;
+    const router = createRouter(db, {
+        requestMeta: async () => {
+            calls++;
+            if (mode === 'upstream') return { ok: false, status: 403, error: { code: 200, message: 'private-token-in-upstream-error' } };
+            if (mode === 'malformed') return { ok: true, status: 200, data: { data: [{ ...approvedRow, id: null }] } };
+            if (mode === 'changed') db.prepare('UPDATE tenant_whatsapp_numbers SET waba_id = ? WHERE id = 2').run('waba-reassigned');
+            const next = mode === 'unsafe' ? 'https://untrusted.test/message_templates?after=secret'
+                : mode === 'repeated' ? 'https://graph.test/v25.0/waba-target/message_templates?after=same' : undefined;
+            return { ok: true, status: 200, data: { data: [approvedRow], paging: { next } } };
+        },
+    });
+
+    const noToken = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-no-token'));
+    assert.equal(noToken.body.code, 'WHATSAPP_TOKEN_REQUIRED');
+    const noWaba = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-no-waba'));
+    assert.equal(noWaba.body.code, 'WHATSAPP_WABA_REQUIRED');
+    assert.equal(calls, 0);
+
+    const denied = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-target'));
+    assert.equal(denied.statusCode, 403);
+    assert.equal(denied.body.details.code, 200);
+    assert.doesNotMatch(JSON.stringify(denied.body), /private-token|welcome|provider_only/);
+    mode = 'unsafe';
+    const unsafe = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-target'));
+    assert.equal(unsafe.statusCode, 502);
+    assert.equal(unsafe.body.code, 'WHATSAPP_TEMPLATES_UNAVAILABLE');
+    assert.equal(calls, 2);
+
+    mode = 'repeated';
+    const repeated = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-target'));
+    assert.equal(repeated.statusCode, 502);
+    assert.equal(calls, 4);
+    mode = 'changed';
+    const changed = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-target'));
+    assert.equal(changed.statusCode, 409);
+    assert.equal(changed.body.code, 'WHATSAPP_SENDER_CHANGED');
+    assert.equal(changed.headers['cache-control'], 'no-store');
+    assert.equal(changed.body.templates, undefined);
+    mode = 'malformed';
+    const malformed = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-target'));
+    assert.equal(malformed.statusCode, 502);
+    assert.equal(malformed.body.code, 'WHATSAPP_TEMPLATES_UNAVAILABLE');
+    assert.equal(malformed.body.templates, undefined);
+});
+
+test('approved template listing covers the 6000-template account limit and rejects an incomplete listing', async t => {
+    const db = createDatabase();
+    t.after(() => db.close());
+    addSenderNumbers(db);
+    let moreBeyondLimit = false;
+    let calls = 0;
+    const router = createRouter(db, {
+        requestMeta: async url => {
+            calls++;
+            const endpoint = new URL(url);
+            const page = Number(endpoint.searchParams.get('after') || 0);
+            const rows = Array.from({ length: 100 }, (_, index) => {
+                const id = page * 100 + index + 1;
+                return { id: String(id), name: `template_${id}`, language: 'ar', status: 'APPROVED' };
+            });
+            const next = page < 59 || moreBeyondLimit ? `${endpoint.origin}${endpoint.pathname}?after=${page + 1}` : undefined;
+            return { ok: true, status: 200, data: { data: rows, paging: { next } } };
+        },
+    });
+
+    const full = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-target'));
+    assert.equal(full.statusCode, 200);
+    assert.equal(full.body.templates.length, 6000);
+    assert.equal(full.body.templates.at(-1).id, '6000');
+    assert.equal(calls, 60);
+
+    moreBeyondLimit = true;
+    const incomplete = await invokeRoute(router, 'get', '/templates/approved', senderRequest('phone-target'));
+    assert.equal(incomplete.statusCode, 502);
+    assert.equal(incomplete.body.code, 'WHATSAPP_TEMPLATES_UNAVAILABLE');
+    assert.equal(incomplete.body.templates, undefined);
+    assert.equal(calls, 120);
+});
 
 test('local template CRUD validates fields, preserves omitted values and enforces tenant ownership', async (t) => {
     const db = createDatabase();

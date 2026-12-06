@@ -77,6 +77,7 @@ export const resolveTenantWhatsAppContext = ({
     decryptToken,
     requireActive = true,
     requireToken = true,
+    requireAccountCredentials = false,
 } = {}) => {
     const normalizedTenantId = Number(tenantId);
     if (!Number.isSafeInteger(normalizedTenantId) || normalizedTenantId <= 0) {
@@ -148,8 +149,13 @@ export const resolveTenantWhatsAppContext = ({
         };
     }
 
+    const allowTenantFallback = !requireAccountCredentials
+        || (String(number.phone_number_id) === String(tenant.phone_number_id)
+            && (!number.waba_id || String(number.waba_id) === String(tenant.waba_id)));
     const accessToken = decryptNumberToken(number.access_token_encrypted, decryptToken)
-        || (typeof accessTokenForTenant === 'function' ? accessTokenForTenant(normalizedTenantId) : null);
+        || (allowTenantFallback && typeof accessTokenForTenant === 'function'
+            ? accessTokenForTenant(normalizedTenantId)
+            : null);
     if (!accessToken && requireToken) {
         return {
             tenant,
@@ -165,12 +171,15 @@ export const resolveTenantWhatsAppContext = ({
         tenant,
         number,
         phoneNumberId: String(number.phone_number_id),
-        wabaId: number.waba_id || tenant.waba_id || null,
+        wabaId: number.waba_id || (allowTenantFallback ? tenant.waba_id : null) || null,
         businessId: number.business_id || tenant.business_id || null,
         datasetId: number.dataset_id || tenant.dataset_id || null,
         accessToken: accessToken ? String(accessToken) : null,
     };
 };
+
+export const sameWhatsAppAccountContext = (first, second) => first.phoneNumberId === second.phoneNumberId
+    && first.wabaId === second.wabaId && first.accessToken === second.accessToken;
 
 export const setDefaultTenantWhatsAppNumber = (database, tenantId, phoneNumberId) => {
     const number = database.prepare(`

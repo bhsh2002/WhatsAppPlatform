@@ -181,6 +181,44 @@ test('tenant broadcasts validate recipients, credentials, suspension and templat
     assert.equal(db.prepare('SELECT COUNT(*) count FROM broadcast_jobs').get().count, 0);
 });
 
+test('broadcasts schedule a provider-only template for the exact sender and language', async (t) => {
+    const db = createDatabase();
+    t.after(() => db.close());
+    db.exec("ALTER TABLE tenants ADD COLUMN waba_id TEXT; UPDATE tenants SET waba_id = 'sender-waba' WHERE id = 1;");
+    const billing = createBilling();
+    const scheduled = [];
+    const router = createTenantBroadcastsRouter({
+        database: db,
+        accessTokenForTenant: () => 'sender-token',
+        requestMeta: async (url, options) => {
+            assert.match(new URL(url).pathname, /\/sender-waba\/message_templates$/);
+            assert.equal(options.headers.Authorization, 'Bearer sender-token');
+            return { ok: true, data: { data: [{
+                id: '12345', name: 'from_meta', language: 'en_US', status: 'APPROVED',
+                category: 'UTILITY', components: [{ type: 'BODY', text: 'Provider notice' }],
+            }] } };
+        },
+        billing,
+        recordMessageCost: () => undefined,
+        schedule: callback => scheduled.push(callback),
+    });
+    const start = language => invokeRoute(router, 'post', '/broadcast', {
+        user: { tenant_id: 1 },
+        headers: { 'x-whatsapp-phone-number-id': 'phone-number-a' },
+        body: { recipients: ['218910000001'], template_name: 'from_meta', template_language: language, meta_template_id: '12345' },
+    });
+    assert.equal((await start('ar')).body.code, 'WHATSAPP_TEMPLATE_NOT_APPROVED_FOR_SENDER');
+    assert.equal(billing.calls.reserves.length, 0);
+    assert.equal(scheduled.length, 0);
+
+    const result = await start('en_US');
+    assert.equal(result.statusCode, 202);
+    const job = db.prepare('SELECT template_name, template_language FROM broadcast_jobs WHERE id = ?').get(result.body.job_id);
+    assert.deepEqual(job, { template_name: 'from_meta', template_language: 'en_US' });
+    assert.equal(billing.calls.reserves.length, 1);
+    assert.equal(scheduled.length, 1);
+});
+
 test('broadcast processing charges only successful recipients and records isolated progress', async (t) => {
     const db = createDatabase();
     t.after(() => db.close());

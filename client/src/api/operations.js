@@ -141,9 +141,10 @@ export const operationsMethods = {
         });
     },
 
-    async portalBroadcast(data) {
+    async portalBroadcast(data, phoneNumberId) {
         return this.request('/api/portal/broadcast', {
             method: 'POST',
+            ...(phoneNumberId && { headers: this.getWhatsAppRequestHeaders(phoneNumberId) }),
             body: JSON.stringify(data),
         });
     },

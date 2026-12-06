@@ -8,14 +8,15 @@ import {
     normalizeTemplateComponents,
     parseTemplateShortcut,
 } from '../services/messaging.js';
-import { readMetaResponse, sendMetaFailure } from '../services/metaHttp.js';
+import { readMetaResponse, requestMetaJson, sendMetaFailure } from '../services/metaHttp.js';
 import { parseListPagination } from '../services/pagination.js';
 import { getWhatsAppConversationWindow } from '../services/whatsappConversationWindow.js';
 import {
     InvalidWhatsAppMessageError,
     normalizeInteractiveInput,
 } from '../services/whatsappMessageValidation.js';
-import { resolveTenantWhatsAppContext } from '../services/whatsappNumbers.js';
+import { resolveTenantWhatsAppContext, sameWhatsAppAccountContext } from '../services/whatsappNumbers.js';
+import { selectApprovedWhatsAppTemplate } from '../services/whatsappSendTemplates.js';
 import { createTenantWhatsAppMediaRouter } from './tenantWhatsAppMedia.js';
 
 const normalizeString = (value, maxLength) => {
@@ -36,8 +37,10 @@ export function createTenantWhatsAppMessagingRouter({
     emitNewMessage = () => undefined,
     emitConversationUpdate = () => undefined,
     fetchImpl = globalThis.fetch,
+    requestMeta = requestMetaJson,
 } = {}) {
-    if (!database || typeof accessTokenForTenant !== 'function' || !billing || typeof fetchImpl !== 'function') {
+    if (!database || typeof accessTokenForTenant !== 'function' || !billing
+        || typeof fetchImpl !== 'function' || typeof requestMeta !== 'function') {
         throw new TypeError('Tenant WhatsApp messaging router requires database, credentials, billing and fetch');
     }
     const db = database;
@@ -213,6 +216,7 @@ router.post('/messages/send', async (req, res) => {
     try {
         const tenantId = req.user.tenant_id;
         const { type, templateId } = req.body;
+        const usesMetaTemplate = Object.hasOwn(req.body, 'metaTemplateId');
         const recipient = normalizeRecipient(req.body.recipient);
         const message = typeof req.body.message === 'string' ? req.body.message.trim() : req.body.message;
         const shortcut = parseTemplateShortcut(req.body.message);
@@ -227,13 +231,14 @@ router.post('/messages/send', async (req, res) => {
         if (type && !['text', 'template'].includes(type)) {
             return res.status(400).json({ error: 'نوع الرسالة غير صالح' });
         }
-        const effectiveType = (type === 'template' || templateId || templateName) ? 'template' : 'text';
+        const effectiveType = (type === 'template' || templateId || templateName || usesMetaTemplate) ? 'template' : 'text';
 
         if (!recipient) {
             return res.status(400).json({ error: 'رقم المستلم مطلوب' });
         }
 
-        const context = resolveContext(req, res);
+        const accountOptions = { requireAccountCredentials: usesMetaTemplate };
+        const context = resolveContext(req, res, accountOptions);
         if (!context) return;
         const { tenant, phoneNumberId, accessToken } = context;
 
@@ -262,20 +267,33 @@ router.post('/messages/send', async (req, res) => {
         let selectedTemplate = null;
 
         if (effectiveType === 'template') {
-            // Get template from database
-            selectedTemplate = templateId
-                ? db.prepare(`
+            if (usesMetaTemplate) {
+                const result = await selectApprovedWhatsAppTemplate({
+                    context,
+                    requestMeta,
+                    id: req.body.metaTemplateId,
+                    name: req.body.templateName,
+                    language: req.body.templateLanguage,
+                });
+                if (!result.ok) {
+                    if (result.code) return res.status(result.status).json({ error: result.message, code: result.code });
+                    return sendMetaFailure(res, result, 'فشل التحقق من القالب لدى Meta');
+                }
+                const currentContext = resolveContext(req, res, accountOptions);
+                if (!currentContext) return;
+                if (!sameWhatsAppAccountContext(context, currentContext)) {
+                    return res.status(409).json({ error: 'تغيّر حساب الرقم المحدد. حدّث قائمة القوالب.', code: 'WHATSAPP_SENDER_CHANGED' });
+                }
+                selectedTemplate = result.template;
+            } else {
+                const selector = templateId ? 'id' : 'name';
+                selectedTemplate = db.prepare(`
                     SELECT id, tenant_id, name, language, category, header_type,
                            header_content, body, footer, buttons, variables, status,
                            meta_template_id, quality_score, parameter_format
-                    FROM templates WHERE id = ? AND tenant_id = ?
-                `).get(templateId, tenantId)
-                : db.prepare(`
-                    SELECT id, tenant_id, name, language, category, header_type,
-                           header_content, body, footer, buttons, variables, status,
-                           meta_template_id, quality_score, parameter_format
-                    FROM templates WHERE name = ? AND tenant_id = ?
-                `).get(templateName, tenantId);
+                    FROM templates WHERE ${selector} = ? AND tenant_id = ?
+                `).get(templateId || templateName, tenantId);
+            }
 
             if (!selectedTemplate) {
                 return res.status(404).json({ error: 'القالب غير موجود' });

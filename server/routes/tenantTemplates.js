@@ -4,7 +4,8 @@ import { META_API_BASE } from '../config/index.js';
 import { requestMetaJson, sendMetaFailure, summarizeMetaException } from '../services/metaHttp.js';
 import { safeMetaNextPageUrl } from '../services/metaPagination.js';
 import { parseListPagination } from '../services/pagination.js';
-import { resolveTenantWhatsAppContext } from '../services/whatsappNumbers.js';
+import { resolveTenantWhatsAppContext, sameWhatsAppAccountContext } from '../services/whatsappNumbers.js';
+import { loadApprovedWhatsAppTemplates, parseMetaTemplateComponents as parseMetaComponents } from '../services/whatsappSendTemplates.js';
 
 const TEMPLATE_COLUMNS = `
     id, tenant_id, name, language, category, header_type, header_content,
@@ -42,37 +43,6 @@ const serializeOptional = value => {
     return JSON.stringify(value);
 };
 
-const parseMetaComponents = components => {
-    let headerType = 'none';
-    let headerContent = '';
-    let body = '';
-    let footer = '';
-    let buttons = null;
-    for (const component of Array.isArray(components) ? components : []) {
-        if (!component || typeof component !== 'object') continue;
-        switch (String(component.type || '').toUpperCase()) {
-            case 'HEADER':
-                headerType = String(component.format || 'text').toLowerCase();
-                headerContent = headerType === 'text'
-                    ? component.text || ''
-                    : component.example?.header_handle?.[0] || '';
-                break;
-            case 'BODY':
-                body = component.text || '';
-                break;
-            case 'FOOTER':
-                footer = component.text || '';
-                break;
-            case 'BUTTONS':
-                buttons = component.buttons || [];
-                break;
-            default:
-                break;
-        }
-    }
-    return { headerType, headerContent, body, footer, buttons };
-};
-
 export function createTenantTemplatesRouter({
     database,
     accessTokenForTenant,
@@ -84,12 +54,13 @@ export function createTenantTemplatesRouter({
     }
     const router = express.Router();
 
-    const resolveContext = (req, res) => {
+    const resolveContext = (req, res, options) => {
         const context = resolveTenantWhatsAppContext({
             database,
             tenantId: req.user?.tenant_id,
             request: req,
             accessTokenForTenant,
+            ...options,
         });
         if (context.error) {
             res.status(context.status).json({ error: context.error, code: context.code });
@@ -121,6 +92,29 @@ export function createTenantTemplatesRouter({
         } catch (error) {
             console.error('[TenantTemplates] List error:', error);
             return res.status(500).json({ error: 'فشل جلب القوالب' });
+        }
+    });
+
+    router.get('/templates/approved', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        try {
+            const options = { requireAccountCredentials: true };
+            const context = resolveContext(req, res, options);
+            if (!context) return;
+            const result = await loadApprovedWhatsAppTemplates({ context, requestMeta, apiBase });
+            if (result.ok) {
+                const current = resolveContext(req, res, options);
+                if (!current) return;
+                if (!sameWhatsAppAccountContext(context, current)) return res.status(409).json({
+                    error: 'تغيّر الرقم المحدد أو بيانات ربطه. أعد جلب القوالب.', code: 'WHATSAPP_SENDER_CHANGED',
+                });
+                return res.json({ phone_number_id: context.phoneNumberId, templates: result.templates });
+            }
+            if (result.code) return res.status(result.status).json({ error: result.message, code: result.code });
+            return sendMetaFailure(res, result, 'فشل جلب القوالب المعتمدة من واتساب');
+        } catch (error) {
+            console.error('[TenantTemplates] Approved list error:', summarizeMetaException(error));
+            return res.status(502).json({ error: 'تعذّر التحقق من القوالب المعتمدة لهذا الرقم.', code: 'WHATSAPP_TEMPLATES_UNAVAILABLE' });
         }
     });
 

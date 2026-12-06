@@ -12,6 +12,7 @@ import { tx } from "../../i18n/tx";
 import { getCurrentLocale } from "../../utils/locale";
 import { PageTitle } from '../../components/Layout/PageTitle';
 import { useLanguage } from '../../context/LanguageContext';
+import { useWhatsAppNumbers } from '../../context/WhatsAppNumberContext';
 import IntegrationRequestBar from '../../components/Inbox/IntegrationRequestBar';
 import NewMessageDialog from '../../components/Inbox/NewMessageDialog';
 import { findMatchingConversation } from '../../components/Inbox/newMessageDraft';
@@ -24,9 +25,11 @@ import {
   readInboxFilters,
   updateInboxSearchFilter,
 } from './inboxFilters';
+import { useApprovedWhatsAppTemplates } from './useApprovedWhatsAppTemplates';
 const TenantInbox = () => {
   const theme = useTheme();
   const { t } = useLanguage();
+  const { selectedPhoneNumberId } = useWhatsAppNumbers();
   const isMobile = useMediaQuery(theme.breakpoints.down('md'));
   const [searchParams, setSearchParams] = useSearchParams();
   const {
@@ -36,6 +39,8 @@ const TenantInbox = () => {
   } = readInboxFilters(searchParams);
   const [conversations, setConversations] = useState([]);
   const [selectedChat, setSelectedChat] = useState(null);
+  const templateCatalog = useApprovedWhatsAppTemplates(selectedChat?.channel === 'whatsapp' ? selectedPhoneNumberId : null);
+  const approvedTemplates = templateCatalog.templates;
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -44,7 +49,6 @@ const TenantInbox = () => {
   const [sendingInteractive, setSendingInteractive] = useState(false);
   const [newMessage, setNewMessage] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
-  const [templates, setTemplates] = useState([]);
   const [windowStatus, setWindowStatus] = useState(null);
   const [syncing, setSyncing] = useState(false);
   const [utilityFallback, setUtilityFallback] = useState(null);
@@ -190,15 +194,6 @@ const TenantInbox = () => {
       }
     }
   }, []);
-  const fetchTemplates = useCallback(async () => {
-    try {
-      const data = await api.getPortalTemplates();
-      setTemplates(data || []);
-    } catch (err) {
-      console.error('Failed to fetch templates:', err);
-      setTemplates([]);
-    }
-  }, []);
   const fetchWindowStatus = useCallback(async contactId => {
     if (!contactId) {
       setWindowStatus(null);
@@ -260,11 +255,9 @@ const TenantInbox = () => {
         } : conv));
       });
       if (selectedChat.channel === 'whatsapp') {
-        fetchTemplates();
         fetchWindowStatus(selectedChat.contact_id);
         setBotSession(null);
       } else {
-        setTemplates([]);
         setWindowStatus(null);
         fetchBotSession(selectedChat);
       }
@@ -274,7 +267,7 @@ const TenantInbox = () => {
       setWindowStatus(null);
       setBotSession(null);
     }
-  }, [selectedChat, fetchMessages, fetchTemplates, fetchWindowStatus, fetchBotSession, markAsRead]);
+  }, [selectedChat, fetchMessages, fetchWindowStatus, fetchBotSession, markAsRead]);
   const clearContactQuery = useCallback(() => {
     const nextParams = new URLSearchParams(searchParams);
     let changed = false;
@@ -292,6 +285,7 @@ const TenantInbox = () => {
   }, [searchParams, setSearchParams]);
   const handleSelectChat = useCallback((conv, options = {}) => {
     isFirstLoad.current = true;
+    selectedChatRef.current = conv;
     setMessages([]);
     setSelectedChat(conv);
     setSendError('');
@@ -485,26 +479,33 @@ const TenantInbox = () => {
   }, [newMessage, selectedChat, sending, windowStatus, fetchMessages, fetchConversations, completeActiveIntegrationRequest, guardIntegrationRequestSend, t]);
   const handleSendTemplate = useCallback(async templateData => {
     if (guardIntegrationRequestSend()) return;
-    if (!selectedChat || sending) return;
+    if (!isSameUnifiedConversation(selectedChatRef.current, selectedChat) || sending
+      || !api.isCurrentWhatsAppSender(selectedPhoneNumberId)) return;
+    const template = approvedTemplates.find(row => row.id === templateData.id);
+    if (!template) return;
     try {
       setSending(true);
+      setSendError('');
       const result = await api.sendPortalMessage({
         recipient: selectedChat.contact_id,
         type: 'template',
-        templateId: templateData.id,
+        metaTemplateId: template.id,
+        templateName: template.name,
+        templateLanguage: template.language,
         components: templateData.components
-      });
+      }, selectedPhoneNumberId);
       await completeActiveIntegrationRequest(result?.message_id);
       await fetchMessages(selectedChat);
       fetchConversations();
       scrollToBottom();
     } catch (err) {
       console.error('Failed to send template:', err);
-      alert(tx("auto.k_ed3ba0d83bee"));
+      const detail = err.data?.error;
+      setSendError(typeof detail === 'string' && (err.data.code || err.data.details) ? detail : t('inbox.templateSendFailed'));
     } finally {
       setSending(false);
     }
-  }, [selectedChat, sending, fetchMessages, fetchConversations, completeActiveIntegrationRequest, guardIntegrationRequestSend]);
+  }, [selectedChat, sending, selectedPhoneNumberId, approvedTemplates, fetchMessages, fetchConversations, completeActiveIntegrationRequest, guardIntegrationRequestSend, t]);
   const handleSendDocument = useCallback(async (file, caption) => {
     if (guardIntegrationRequestSend()) return;
     if (!file || !selectedChat) return;
@@ -890,7 +891,7 @@ const TenantInbox = () => {
                   </Alert>
                 )}
                 <Box sx={{ flex: 1, minHeight: 0, display: 'flex' }}>
-                  {selectedChat?.channel === 'whatsapp' ? <ChatWindow selectedChat={chatWindowChat} messages={messages} loadingMessages={loadingMessages} onSendMessage={handleSendWAMessage} onSendTemplate={handleSendTemplate} onSendDocument={handleSendDocument} onSendImage={handleSendImage} onSendInteractive={handleSendInteractive} onBack={() => setSelectedChat(null)} newMessage={newMessage} setNewMessage={setNewMessage} sending={sending} sendingDoc={sendingDoc} sendingInteractive={sendingInteractive} messagesEndRef={messagesEndRef} messagesContainerRef={messagesContainerRef} getDisplayName={getDisplayName} formatTime={formatTime} getStatusIcon={getStatusIcon} getMediaDownloadUrl={getMediaDownloadUrl} getDateKey={getDateKey} templates={templates} windowStatus={windowStatus} integrationProducts={integrationProducts} productCapability={productCapability} /> : <UnifiedChatWindow selectedChat={selectedChat} messages={messages} loadingMessages={loadingMessages} onBack={() => setSelectedChat(null)} onSendMessage={selectedChat?.channel === 'sms' ? handleSendSmsMessage : handleSendMessengerMessage} canSend={selectedChat?.channel !== 'sms' || /^\+?\d{5,20}$/.test(selectedChat.contact_id || '')} newMessage={newMessage} setNewMessage={setNewMessage} sending={sending} messagesEndRef={messagesEndRef} messagesContainerRef={messagesContainerRef} getDisplayName={getDisplayName} formatTime={formatTime} onSendUtilityMessage={selectedChat?.channel === 'messenger' ? handleSendUtilityMessage : undefined} getMessageTags={selectedChat?.channel === 'messenger' ? handleGetMessageTags : undefined} utilityFallback={utilityFallback} botSession={botSession} onBotStatusChange={handleBotStatusChange} integrationProducts={integrationProducts} productCapability={productCapability} />}
+                  {selectedChat?.channel === 'whatsapp' ? <ChatWindow selectedChat={chatWindowChat} messages={messages} loadingMessages={loadingMessages} onSendMessage={handleSendWAMessage} onSendTemplate={handleSendTemplate} onSendDocument={handleSendDocument} onSendImage={handleSendImage} onSendInteractive={handleSendInteractive} onBack={() => setSelectedChat(null)} newMessage={newMessage} setNewMessage={setNewMessage} sending={sending} sendingDoc={sendingDoc} sendingInteractive={sendingInteractive} messagesEndRef={messagesEndRef} messagesContainerRef={messagesContainerRef} getDisplayName={getDisplayName} formatTime={formatTime} getStatusIcon={getStatusIcon} getMediaDownloadUrl={getMediaDownloadUrl} getDateKey={getDateKey} templateCatalog={templateCatalog} templatePickerScope={`${selectedPhoneNumberId}:${getUnifiedConversationKey(selectedChat)}`} windowStatus={windowStatus} integrationProducts={integrationProducts} productCapability={productCapability} /> : <UnifiedChatWindow selectedChat={selectedChat} messages={messages} loadingMessages={loadingMessages} onBack={() => setSelectedChat(null)} onSendMessage={selectedChat?.channel === 'sms' ? handleSendSmsMessage : handleSendMessengerMessage} canSend={selectedChat?.channel !== 'sms' || /^\+?\d{5,20}$/.test(selectedChat.contact_id || '')} newMessage={newMessage} setNewMessage={setNewMessage} sending={sending} messagesEndRef={messagesEndRef} messagesContainerRef={messagesContainerRef} getDisplayName={getDisplayName} formatTime={formatTime} onSendUtilityMessage={selectedChat?.channel === 'messenger' ? handleSendUtilityMessage : undefined} getMessageTags={selectedChat?.channel === 'messenger' ? handleGetMessageTags : undefined} utilityFallback={utilityFallback} botSession={botSession} onBotStatusChange={handleBotStatusChange} integrationProducts={integrationProducts} productCapability={productCapability} />}
                 </Box>
             </Box>
             {newMessageOpen && (

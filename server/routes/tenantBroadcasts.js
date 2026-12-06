@@ -1,6 +1,6 @@
 import express from 'express';
 
-import { requestMetaJson } from '../services/metaHttp.js';
+import { requestMetaJson, sendMetaFailure } from '../services/metaHttp.js';
 import { parseListPagination } from '../services/pagination.js';
 import {
     BROADCAST_JOB_COLUMNS,
@@ -9,7 +9,8 @@ import {
     normalizeBroadcastString,
     parseBroadcastJobId,
 } from '../services/broadcastProcessor.js';
-import { resolveTenantWhatsAppContext } from '../services/whatsappNumbers.js';
+import { resolveTenantWhatsAppContext, sameWhatsAppAccountContext } from '../services/whatsappNumbers.js';
+import { selectApprovedWhatsAppTemplate } from '../services/whatsappSendTemplates.js';
 
 export function createTenantBroadcastsRouter({
     database,
@@ -47,6 +48,7 @@ export function createTenantBroadcastsRouter({
         let reservation = null;
         try {
             const tenantId = req.user.tenant_id;
+            const usesMetaTemplate = Object.hasOwn(req.body || {}, 'meta_template_id');
             const recipients = normalizeBroadcastRecipients(req.body?.recipients, { maxRecipients: 100 });
             const templateName = normalizeBroadcastString(req.body?.template_name, 512);
             const templateLanguage = req.body?.template_language == null
@@ -62,22 +64,47 @@ export function createTenantBroadcastsRouter({
                 return res.status(400).json({ error: 'لغة القالب غير صالحة' });
             }
 
-            const context = resolveTenantWhatsAppContext({
+            const contextOptions = {
                 database,
                 tenantId,
                 request: req,
                 accessTokenForTenant,
-            });
+                requireAccountCredentials: usesMetaTemplate,
+            };
+            const context = resolveTenantWhatsAppContext(contextOptions);
             if (context.error) {
                 return res.status(context.status).json({ error: context.error, code: context.code });
             }
             const { tenant, phoneNumberId, accessToken } = context;
-            const template = database.prepare(`
-                SELECT id, tenant_id, name, language, category, header_type,
-                       header_content, body, footer, buttons, variables
-                FROM templates
-                WHERE tenant_id = ? AND name = ?
-            `).get(tenantId, templateName);
+            let template;
+            if (usesMetaTemplate) {
+                const result = await selectApprovedWhatsAppTemplate({
+                    context,
+                    requestMeta,
+                    id: req.body.meta_template_id,
+                    name: templateName,
+                    language: typeof req.body.template_language === 'string' ? templateLanguage : null,
+                });
+                if (!result.ok) {
+                    if (result.code) return res.status(result.status).json({ error: result.message, code: result.code });
+                    return sendMetaFailure(res, result, 'فشل التحقق من القالب لدى Meta');
+                }
+                const currentContext = resolveTenantWhatsAppContext(contextOptions);
+                if (currentContext.error) {
+                    return res.status(currentContext.status).json({ error: currentContext.error, code: currentContext.code });
+                }
+                if (!sameWhatsAppAccountContext(context, currentContext)) {
+                    return res.status(409).json({ error: 'تغيّر حساب الرقم المحدد. حدّث قائمة القوالب.', code: 'WHATSAPP_SENDER_CHANGED' });
+                }
+                template = result.template;
+            } else {
+                template = database.prepare(`
+                    SELECT id, tenant_id, name, language, category, header_type,
+                           header_content, body, footer, buttons, variables
+                    FROM templates
+                    WHERE tenant_id = ? AND name = ?
+                `).get(tenantId, templateName);
+            }
             if (!template) return res.status(400).json({ error: 'القالب غير موجود' });
 
             const localBilling = billing.resolveLocalQuantity({

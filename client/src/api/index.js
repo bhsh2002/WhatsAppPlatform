@@ -42,10 +42,14 @@ class ApiService {
         }
     }
 
-    getWhatsAppRequestHeaders() {
-        return this._whatsappPhoneNumberId
-            ? { 'X-WhatsApp-Phone-Number-Id': this._whatsappPhoneNumberId }
+    getWhatsAppRequestHeaders(phoneNumberId = this._whatsappPhoneNumberId) {
+        return phoneNumberId
+            ? { 'X-WhatsApp-Phone-Number-Id': String(phoneNumberId) }
             : {};
+    }
+
+    isCurrentWhatsAppSender(phoneNumberId) {
+        return Boolean(phoneNumberId) && String(phoneNumberId) === this._whatsappPhoneNumberId;
     }
 
     /**

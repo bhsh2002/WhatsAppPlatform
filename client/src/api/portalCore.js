@@ -47,14 +47,14 @@ export const portalCoreMethods = {
         return this.request(`/api/portal/conversations/${phone}/messages${query ? `?${query}` : ''}`);
     },
 
-    async uploadPortalMediaToMeta(file) {
+    async uploadPortalMediaToMeta(file, phoneNumberId) {
         const formData = new FormData();
         formData.append('file', file);
 
         const response = await fetch(`${this.baseUrl}/api/portal/media/upload-to-meta`, {
             method: 'POST',
             credentials: 'include',
-            headers: this.getWhatsAppRequestHeaders(),
+            headers: this.getWhatsAppRequestHeaders(phoneNumberId),
             body: formData,
         });
 
@@ -83,9 +83,10 @@ export const portalCoreMethods = {
         return data;
     },
 
-    async sendPortalMessage(data) {
+    async sendPortalMessage(data, phoneNumberId) {
         return this.request('/api/portal/messages/send', {
             method: 'POST',
+            ...(phoneNumberId && { headers: this.getWhatsAppRequestHeaders(phoneNumberId) }),
             body: JSON.stringify(data),
         });
     },
@@ -107,6 +108,20 @@ export const portalCoreMethods = {
 
     async getPortalTemplates() {
         return this.request('/api/portal/templates');
+    },
+
+    async getPortalApprovedWhatsAppTemplates(phoneNumberId) {
+        if (!phoneNumberId) throw new TypeError('A WhatsApp sender is required');
+        const catalog = await this.request('/api/portal/templates/approved', {
+            headers: this.getWhatsAppRequestHeaders(phoneNumberId),
+            cache: 'no-store',
+        });
+        if (catalog?.phone_number_id !== String(phoneNumberId) || !Array.isArray(catalog.templates)
+            || !catalog.templates.every(row => row?.status === 'approved'
+                && [row.id, row.name, row.language].every(value => typeof value === 'string' && value.trim()))) {
+            throw new Error('Invalid WhatsApp template catalog');
+        }
+        return catalog.templates;
     },
 
     async getPortalTemplate(id) {

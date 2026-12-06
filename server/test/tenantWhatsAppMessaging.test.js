@@ -190,6 +190,64 @@ test('text and template sends enforce the conversation window, tenant template a
     assert.equal(billing.calls.commits.length, 2);
 });
 
+test('sender-selected templates use the current approved Meta version before billing or dispatch', async (t) => {
+    const db = createDatabase();
+    t.after(() => db.close());
+    db.exec(`
+        ALTER TABLE tenants ADD COLUMN waba_id TEXT;
+        UPDATE tenants SET waba_id = 'default-waba' WHERE id = 1;
+        CREATE TABLE tenant_whatsapp_numbers (
+            id INTEGER PRIMARY KEY, tenant_id INTEGER, phone_number_id TEXT,
+            waba_id TEXT, access_token_encrypted TEXT, is_default INTEGER,
+            is_active INTEGER, created_at TEXT
+        );
+        INSERT INTO tenant_whatsapp_numbers VALUES
+            (1, 1, 'phone/A', 'default-waba', 'default-meta-token', 1, 1, '2026-01-01'),
+            (2, 1, 'new-phone', 'new-waba', 'new-meta-token', 0, 1, '2026-02-01');
+    `);
+    const sends = [];
+    let revokeSender = false;
+    const { router, billing } = createRouter(db, {
+        requestMeta: async (url, options) => {
+            const isNewAccount = new URL(url).pathname.endsWith('/new-waba/message_templates');
+            assert.equal(options.headers.Authorization, isNewAccount ? 'Bearer new-meta-token' : 'Bearer default-meta-token');
+            assert.equal(new URL(url).searchParams.get('name'), 'account_notice');
+            if (revokeSender) db.prepare('UPDATE tenant_whatsapp_numbers SET is_active = 0 WHERE id = 2').run();
+            return { ok: true, data: { data: [{
+                id: isNewAccount ? '12345' : '67890', name: 'account_notice', language: 'en_US',
+                status: 'APPROVED', category: 'UTILITY', components: [{ type: 'BODY', text: 'Current provider text {{1}}' }],
+            }] } };
+        },
+        fetchImpl: async (url, options) => {
+            sends.push({ url, payload: JSON.parse(options.body) });
+            return new Response(JSON.stringify({ messages: [{ id: 'wa-scoped-template' }] }), { status: 200 });
+        },
+    });
+    const send = (sender, language = 'en_US') => invoke(router, 'post', '/messages/send', {
+        headers: { 'x-whatsapp-phone-number-id': sender },
+        body: {
+            recipient: '218910000001', type: 'template', metaTemplateId: '12345',
+            templateName: 'account_notice', templateLanguage: language,
+            components: [{ type: 'body', parameters: [{ type: 'text', text: 'Alice' }] }],
+        },
+    });
+    assert.equal((await send('phone/A')).body.code, 'WHATSAPP_TEMPLATE_NOT_APPROVED_FOR_SENDER');
+    assert.equal((await send('new-phone', 'ar')).body.code, 'WHATSAPP_TEMPLATE_NOT_APPROVED_FOR_SENDER');
+    assert.equal(sends.length, 0);
+    assert.equal(billing.calls.reserves.length, 0);
+
+    assert.equal((await send('new-phone')).statusCode, 200);
+    assert.match(sends[0].url, /\/new-phone\/messages$/);
+    assert.equal(sends[0].payload.template.language.code, 'en_US');
+    assert.equal(sends[0].payload.template.name, 'account_notice');
+    assert.match(db.prepare("SELECT content FROM messages WHERE wamid = 'wa-scoped-template'").get().content, /Current provider text Alice/);
+
+    revokeSender = true;
+    assert.equal((await send('new-phone')).body.code, 'WHATSAPP_NUMBER_INACTIVE');
+    assert.equal(sends.length, 1);
+    assert.equal(billing.calls.reserves.length, 1);
+});
+
 test('interactive messages validate payload and settle billing on Meta success or failure', async (t) => {
     const db = createDatabase();
     t.after(() => db.close());

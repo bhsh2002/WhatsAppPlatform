@@ -1,32 +1,39 @@
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Dialog, DialogTitle, DialogContent, DialogActions, Button, List, ListItem, ListItemText, TextField, Box, Typography, Chip, InputAdornment, IconButton, Paper, Divider, CircularProgress } from '@mui/material';
 import { Search as SearchIcon, Close as CloseIcon, Description as TemplateIcon, AttachFile as AttachFileIcon } from '@mui/icons-material';
 import api from '../../api';
 import { tx } from "../../i18n/tx";
+import ApprovedTemplateNotice from './ApprovedTemplateNotice';
 const TemplatePicker = ({
   open,
   onClose,
   onSelect,
-  templates = []
+  templates = [],
+  catalog = null,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
-  const [selectedTemplate, setSelectedTemplate] = useState(null);
+  const [selectedTemplateId, setSelectedTemplateId] = useState(null);
   const [variables, setVariables] = useState({});
   const [uploading, setUploading] = useState(false);
+  const sendRequest = useRef(0);
+  const sender = catalog?.phoneNumberId;
+  useLayoutEffect(() => () => { sendRequest.current += 1; }, [open, sender]);
 
   const [previousOpen, setPreviousOpen] = useState(open);
   if (open !== previousOpen) {
     setPreviousOpen(open);
     if (open) {
       setSearchTerm('');
-      setSelectedTemplate(null);
+      setSelectedTemplateId(null);
       setVariables({});
     }
   }
 
-  // Filter templates
-  const filteredTemplates = templates.filter(t => t.name.toLowerCase().includes(searchTerm.toLowerCase()) && t.status === 'approved' // Only show approved templates
-  );
+  const approvedTemplates = templates.filter(template => template.status === 'approved');
+  const selectedTemplate = approvedTemplates.find(template => template.id === selectedTemplateId);
+  const filteredTemplates = approvedTemplates.filter(template => template.name.toLowerCase().includes(searchTerm.toLowerCase()));
+  const showCatalogNotice = catalog && (catalog.status !== 'ready' || catalog.templates.length === 0);
+  const close = () => { if (!uploading) onClose(); };
 
   // Extract variables from template body, header, and buttons
   const getTemplateVariables = template => {
@@ -76,7 +83,8 @@ const TemplatePicker = ({
     return vars;
   };
   const handleTemplateClick = template => {
-    setSelectedTemplate(template);
+    if (uploading) return;
+    setSelectedTemplateId(template.id);
     setVariables({});
   };
   const handleVariableChange = (section, index, value) => {
@@ -86,7 +94,10 @@ const TemplatePicker = ({
     }));
   };
   const handleSend = async () => {
-    if (!selectedTemplate) return;
+    if (!selectedTemplate || uploading) return;
+    const requestId = ++sendRequest.current;
+    const isCurrent = () => requestId === sendRequest.current && (!catalog || api.isCurrentWhatsAppSender(sender));
+    if (!isCurrent()) return;
     const templateVars = getTemplateVariables(selectedTemplate);
     const isNamed = selectedTemplate.parameter_format === 'named';
     const components = [];
@@ -103,19 +114,20 @@ const TemplatePicker = ({
           if (fileOrLink instanceof File) {
             setUploading(true);
             try {
-              const res = await api.uploadPortalMediaToMeta(fileOrLink);
+              const res = await api.uploadPortalMediaToMeta(fileOrLink, sender);
               headerParams.push({
                 type: hType,
                 [hType]: {
-                  id: res.id
+                  id: res.id,
+                  ...(hType === 'document' && res.filename && { filename: res.filename }),
                 }
               });
             } catch (e) {
-              setUploading(false);
-              alert(tx("auto.k_b3c22c0578ad") + e.message);
+              if (isCurrent()) alert(tx("auto.k_b3c22c0578ad") + e.message);
               return;
+            } finally {
+              if (requestId === sendRequest.current) setUploading(false);
             }
-            setUploading(false);
           } else if (typeof fileOrLink === 'string') {
             // Fallback in case a URL was pasted programmatically
             headerParams.push({
@@ -167,6 +179,7 @@ const TemplatePicker = ({
         });
       }
     });
+    if (!isCurrent()) return;
     onSelect({
       id: selectedTemplate.id,
       name: selectedTemplate.name,
@@ -209,14 +222,14 @@ const TemplatePicker = ({
     }
     return null;
   };
-  return <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth slotProps={{ paper: { 'aria-label': tx("auto.k_8fa6558c1e58") } }}>
+  return <Dialog open={open} onClose={close} maxWidth="md" fullWidth slotProps={{ paper: { 'aria-label': tx("auto.k_8fa6558c1e58") } }}>
             <DialogTitle sx={{
       display: 'flex',
       justifyContent: 'space-between',
       alignItems: 'center'
     }}>{tx("auto.k_8fa6558c1e58")}
 
-        <IconButton aria-label={tx("auto.k_e776b0209b50")} onClick={onClose} size="small"><CloseIcon /></IconButton>
+        <IconButton aria-label={tx("auto.k_e776b0209b50")} onClick={close} size="small" disabled={uploading}><CloseIcon /></IconButton>
             </DialogTitle>
             <DialogContent dividers sx={{
       height: '60vh',
@@ -263,7 +276,7 @@ const TemplatePicker = ({
             p: 3,
             textAlign: 'center',
             color: 'text.secondary'
-          }}>{tx("auto.k_cead73eab5df")}
+          }}>{showCatalogNotice ? <ApprovedTemplateNotice catalog={catalog} /> : tx("auto.k_cead73eab5df")}
 
             </Box>}
                     </List>

@@ -1,12 +1,57 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
+import { operationsMethods } from '../../api/operations.js';
+import { portalCoreMethods } from '../../api/portalCore.js';
 import { savanaIntegrationMethods } from '../../api/savanaIntegrations.js';
 
 const capture = () => {
     const calls = [];
     return { calls, client: { request: async (...args) => { calls.push(args); return { server: true }; } } };
 };
+
+test('template lookup, attachment upload, Inbox send and Broadcast submit pin the same selected sender', async t => {
+    const { calls, client } = capture();
+    const sender = '6616638';
+    const header = { 'X-WhatsApp-Phone-Number-Id': sender };
+    const row = { id: '890001', name: 'certificate', language: 'ar', status: 'approved' };
+    client.baseUrl = 'https://workspace.test';
+    client.getWhatsAppRequestHeaders = (phoneNumberId = 'other-sender') => ({ 'X-WhatsApp-Phone-Number-Id': phoneNumberId });
+    client.request = async (...args) => {
+        calls.push(args);
+        return { phone_number_id: sender, templates: [row] };
+    };
+    assert.deepEqual(await portalCoreMethods.getPortalApprovedWhatsAppTemplates.call(client, sender), [row]);
+
+    const fetchMock = t.mock.method(globalThis, 'fetch', async () => Response.json({ id: 'media-on-sender' }));
+    const file = new File(['example'], 'sample.pdf', { type: 'application/pdf' });
+    const media = await portalCoreMethods.uploadPortalMediaToMeta.call(client, file, sender);
+    const [, upload] = fetchMock.mock.calls[0].arguments;
+    assert.deepEqual(upload.headers, header);
+    assert.equal(upload.body.get('file').name, 'sample.pdf');
+
+    const components = [{ type: 'header', parameters: [{ type: 'document', document: { id: media.id } }] }];
+    const message = { recipient: '10001', type: 'template', metaTemplateId: row.id, templateName: row.name, templateLanguage: row.language, components };
+    const broadcast = { recipients: ['10001'], meta_template_id: row.id, template_name: row.name, template_language: row.language, template_params: components };
+    await portalCoreMethods.sendPortalMessage.call(client, message, sender);
+    await operationsMethods.portalBroadcast.call(client, broadcast, sender);
+    assert.deepEqual(calls, [
+        ['/api/portal/templates/approved', { headers: header, cache: 'no-store' }],
+        ['/api/portal/messages/send', { method: 'POST', headers: header, body: JSON.stringify(message) }],
+        ['/api/portal/broadcast', { method: 'POST', headers: header, body: JSON.stringify(broadcast) }],
+    ]);
+});
+
+test('an empty approved catalog is a successful read but another sender or an unapproved row is rejected', async () => {
+    const client = { getWhatsAppRequestHeaders: () => ({}) };
+    const getCatalog = phoneNumberId => portalCoreMethods.getPortalApprovedWhatsAppTemplates.call(client, phoneNumberId);
+    client.request = async () => ({ phone_number_id: '6616638', templates: [] });
+    assert.deepEqual(await getCatalog('6616638'), []);
+    await assert.rejects(getCatalog('other-sender'), /Invalid WhatsApp template catalog/);
+    await assert.rejects(getCatalog(null), /A WhatsApp sender is required/);
+    client.request = async () => ({ phone_number_id: '6616638', templates: [{ id: '123', name: 'draft', language: 'ar', status: 'pending' }] });
+    await assert.rejects(getCatalog('6616638'), /Invalid WhatsApp template catalog/);
+});
 
 test('workspace review requests forward only named opaque selections and business fields', async () => {
     const { calls, client } = capture();
